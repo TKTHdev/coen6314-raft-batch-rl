@@ -1,0 +1,57 @@
+{
+  "n_dev": 47,
+  "n_test": 24,
+  "settings_dev": 23,
+  "noise_floor_rep1_vs_rep2": {
+    "p99": {
+      "rmse_log": 0.07700060234952165,
+      "mdape": 5.579368278522173,
+      "max_factor": 1.599679407872797
+    },
+    "tput": {
+      "rmse_log": 0.07928262309082518,
+      "mdape": 6.826465888370942,
+      "max_factor": 1.6260845613551849
+    }
+  },
+  "carried": [
+    "Linear",
+    "Gaussian process",
+    "Poly ridge",
+    "kNN"
+  ],
+  "test_hyperparams": {
+    "Linear/p99": {},
+    "Gaussian process/p99": {},
+    "Poly ridge/p99": {
+      "polynomialfeatures__degree": 3,
+      "ridge__alpha": 0.001
+    },
+    "kNN/p99": {
+      "kneighborsregressor__n_neighbors": 6,
+      "kneighborsregressor__weights": "distance"
+    },
+    "Linear/tput": {},
+    "Gaussian process/tput": {},
+    "Poly ridge/tput": {
+      "polynomialfeatures__degree": 2,
+      "ridge__alpha": 0.001
+    },
+    "kNN/tput": {
+      "kneighborsregressor__n_neighbors": 3,
+      "kneighborsregressor__weights": "distance"
+    }
+  },
+  "cpu_s_loso": {
+    "Mean": 0.027663018001476303,
+    "Linear": 0.059183969991863705,
+    "Poly ridge": 6.735722555007669,
+    "kNN": 4.1205274399981136,
+    "Tree": 4.083371296001133,
+    "Random forest": 63.36242470500292,
+    "Grad. boosting": 39.83758752999711,
+    "Gaussian process": 14.528745105009875
+  },
+  "slo_ms": 1000.0,
+  "dev_violation_rate": 0.5531914893617021
+}

@@ -1,0 +1,360 @@
+\documentclass[10pt]{article}
+\usepackage[letterpaper,margin=0.7in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{nosep,leftmargin=1.2em}
+\titleformat{\section}{\normalsize\bfseries}{\thesection}{0.5em}{}
+\titleformat{\subsection}{\small\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{6pt}{2pt}
+\titlespacing*{\subsection}{0pt}{4pt}{1pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+\pagestyle{plain}
+\graphicspath{{../figs/}}
+
+\begin{document}
+
+\begin{center}
+{\large\bfseries Predicting the Best Batch Size for Raft Log Replication}\\[2pt]
+COEN 6314 Progress Report: Model Development and Qualitative Evaluation
+\quad$\cdot$\quad Harunari Takata (individual project)
+\end{center}
+
+\section*{Progress since the last report}
+For this stage, I used the 71 valid runs collected for the previous report. The setup has
+3 replicas on a LAN with a round-trip time of about 3\,ms, and the log is synced to a local
+disk. The workload consists of $W$ client workers issuing writes; each worker waits for a
+response before sending its next request. I varied the worker count $W$ from 1 to 4096 with
+batch size $B=1$, then varied $B$ from 1 to 1024 with $W=1024$. Each setting has 3 repetitions,
+except $B=4$, where an SSH disconnection left 2 valid runs.
+
+I have not yet added runtime changes to $B$ or measured the full $W\times B$ grid. This report
+therefore focuses on the offline part of the proposal: predicting each run's p99 latency
+(the 99th percentile) and throughput from $(W,B)$, then using those predictions to choose a
+batch size. The available data do not support the proposed per-second evaluation of latency
+violations or comparison with the doubling/halving controller. Section~\ref{sec:next}
+describes the work still needed for the final report.
+
+\section{Model development}
+
+\subsection{Prediction task and evaluation setup}
+The inputs are $x=(\log_2 W,\log_2 B)$, and the two targets are $\log_{10}$ p99 latency in
+milliseconds and $\log_{10}$ throughput in writes/s. I use log targets because the measurements
+span several orders of magnitude: a 20\% error at 20\,ms should carry the same weight as a
+20\% error at 20\,s. Throughput is a target rather than an input, since it is closely related
+to mean latency at a fixed worker count through $X\bar R\approx W$
+(Section~\ref{sec:little}).
+
+Before fitting any models, I assigned repetitions 1 and 2 to the development set (47 runs,
+23 distinct settings) and repetition 3 to the test set (24 runs). I used the test set only
+once, after making all model choices on the development set. Since the test runs repeat
+settings already seen during training, they show how well predictions hold up across runs.
+They do not test performance at new settings.
+
+To evaluate new settings, I used nested cross-validation, keeping runs with the same $(W,B)$
+together. The outer loop leaves out one setting at a time (LOSO), giving 23 folds. Within each
+fold, a 5-fold GroupKFold split of the remaining 22 settings selects hyperparameters by mean
+squared error. This keeps the held-out setting out of both training and tuning.
+
+\subsection{Models and hyperparameters}
+I compared a mean predictor, the proposal's linear baseline, and six nonlinear models:
+\begin{itemize}
+\item \textbf{Mean and linear regression.} The mean predictor returns the training mean for
+  every input. It provides a basic reference; linear regression tests how much the two
+  log-transformed inputs can explain without nonlinear terms.
+\item \textbf{Polynomial ridge.} I standardized the inputs and tested degrees 2 and 3 with
+  $\alpha\in\{10^{-3},10^{-2},10^{-1},1\}$. The most frequent choices were degree 3 with
+  $\alpha=10^{-3}$ for p99, and degree 2 for throughput.
+\item \textbf{$k$-nearest neighbours.} With standardized inputs, I tested
+  $k\in\{1,2,3,4,6\}$ and either uniform or distance weights. The selected model used $k=3$
+  with distance weights.
+\item \textbf{Tree models.} For the decision tree, I tested depths of 2, 3, 4 or unlimited,
+  and minimum leaf sizes of 1, 2 or 4. The random forest used 300 trees, 1 or 2 features per
+  split, and the same leaf sizes. For gradient boosting, I tested 100 or 300 trees, learning
+  rates of 0.05 or 0.1, and depths of 1, 2 or 3.
+\item \textbf{Gaussian process (GP).} I chose a constant-scaled anisotropic RBF kernel with a
+  white-noise term and normalized targets. The two length scales, variance and noise are fitted
+  by marginal likelihood within each fold, with 5 restarts. I included the GP because it can
+  fit smooth trends in a small dataset and estimate uncertainty in its predictions.
+\end{itemize}
+I ran the comparisons on one machine using scikit-learn 1.9.1 and sequential grid search.
+The full nested evaluation of both targets took 441\,s for the random forest, 271\,s for
+gradient boosting, and under 9\,s for each other model (Table~\ref{tab:loso}). Fitting the final
+GP takes less than a second. Collecting more data is the larger practical cost, at about
+40\,s of cluster time per run.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{p99 latency} & \multicolumn{3}{c}{Throughput} & \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Model & RMSE$_{\log}$ & MdAPE & worst & RMSE$_{\log}$ & MdAPE & worst & time (s) \\
+\midrule
+Mean & 0.843 & 77\% & 55$\times$ & 0.385 & 65\% & 4.8$\times$ & 0.04 \\
+Linear & 0.136 & 24\% & 2.0$\times$ & 0.186 & 20\% & 2.6$\times$ & 0.07 \\
+Polynomial ridge & 0.069 & \textbf{5.9\%} & 1.7$\times$ & 0.115 & 20\% & 1.9$\times$ & 8.5 \\
+$k$-NN & 0.130 & 11\% & 2.4$\times$ & 0.110 & 11\% & 2.1$\times$ & 8.8 \\
+Decision tree & 0.230 & 43\% & 2.7$\times$ & 0.162 & 21\% & 2.8$\times$ & 5.3 \\
+Random forest & 0.191 & 37\% & 2.3$\times$ & 0.116 & 15\% & 2.0$\times$ & 441 \\
+Gradient boosting & 0.217 & 43\% & 2.3$\times$ & 0.122 & 14\% & 1.9$\times$ & 271 \\
+Gaussian process & \textbf{0.053} & 6.3\% & \textbf{1.4$\times$} & \textbf{0.103} & \textbf{11\%} & 2.3$\times$ & 7.8 \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Run-to-run noise: repetition 2 predicted by repetition 1 of the same setting}}\\
+Noise floor & 0.077 & 5.6\% & 1.6$\times$ & 0.079 & 6.8\% & 1.6$\times$ & -- \\
+\bottomrule
+\end{tabular}
+\caption{Nested leave-one-setting-out results on the development set (47 runs, 23 settings).
+RMSE$_{\log}$ measures error in $\log_{10}$ units; an error of 0.05 corresponds to a factor of
+$10^{0.05}=1.12$. MdAPE is the median absolute percentage error. ``Worst'' is the largest
+prediction error expressed as a factor, in either direction. Time covers the full nested
+evaluation of both targets.}
+\label{tab:loso}
+\end{table}
+
+\subsection{Results}
+The GP had the lowest LOSO RMSE for both targets (Table~\ref{tab:loso}, Fig.~\ref{fig:loso}).
+For p99, its RMSE$_{\log}$ was 0.053, compared with 0.077 when predicting one repetition
+from another at the same setting. It also placed 94\% of p99 predictions within 25\% of the
+measurement. Polynomial ridge was close on p99 but less accurate on throughput. The linear
+baseline had a median p99 error of 24\%; it struggled with the curvature of the latency trend
+and the throughput plateau above $B=16$. All three tree models had larger p99 errors than
+linear regression. I examine this pattern in Section~\ref{sec:trees}.
+
+Based on the development results, I evaluated four models on the test set: linear regression
+and the three models with the lowest mean RMSE$_{\log}$ across the two targets (GP, polynomial
+ridge and $k$-NN). As a reference, I used a lookup table that averages the development
+measurements for each setting in log space. Distance-weighted $k$-NN gives exactly the same
+predictions here because the test inputs coincide with training inputs. The GP performed
+similarly to the lookup table: RMSE$_{\log}$ was 0.060 versus 0.062 for p99, and 0.058 versus
+0.059 for throughput (Table~\ref{tab:test}). These small differences suggest that, at settings
+already measured, variation between runs limits the benefit of fitting a model.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{p99 latency} & \multicolumn{3}{c}{Throughput}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Model (fit on all 47 development runs) & RMSE$_{\log}$ & MdAPE & worst & RMSE$_{\log}$ & MdAPE & worst\\
+\midrule
+Lookup: mean of same setting (= $k$-NN) & 0.062 & 5.3\% & 1.5$\times$ & 0.059 & 6.8\% & 1.3$\times$\\
+Linear & 0.139 & 19\% & 2.1$\times$ & 0.174 & 17\% & 2.2$\times$\\
+Polynomial ridge & 0.061 & 7.6\% & 1.4$\times$ & 0.092 & 20\% & 1.5$\times$\\
+Gaussian process & 0.060 & 6.8\% & 1.4$\times$ & 0.058 & 9.3\% & 1.3$\times$\\
+\bottomrule
+\end{tabular}
+\caption{Held-out test runs (repetition 3, 24 runs), predicted once.}
+\label{tab:test}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.86\linewidth]{loso_curves.png}
+\caption{Leave-one-setting-out predictions: each point on a prediction curve was computed with that
+setting excluded from training. Gray points show development measurements. The left panels
+vary $W$ at $B=1$; the right panels vary $B$ at $W=1024$. The random forest predicts roughly
+half the measured p99 across the worker-count sweep.}
+\label{fig:loso}
+\end{figure}
+
+\textbf{Latency targets and batch-size selection.} Only 6 of the 47 development runs meet the
+proposal's 50\,ms target, all at $W\le4$. For this evaluation, I therefore used a p99 target
+of 1\,s, which 45\% of development runs meet. Classifying the LOSO predictions as above or
+below 1\,s gives a balanced accuracy of 0.94 for linear regression and 0.88--0.89 for the GP,
+polynomial ridge, $k$-NN and a logistic regression trained directly on the label. The tree
+models reach 0.84. All five GP errors and all three linear regression errors occur at
+$W=1024$, $B\ge64$, where measured p99 values lie near the threshold, between 0.89 and 1.5\,s.
+
+I then used each of the four selected models to choose the batch size with the lowest
+predicted p99 at $W=1024$, and evaluated that choice on the test runs
+(Table~\ref{tab:decision}). All four chose $B=1024$, as did the best fixed batch size on the
+development set. Its test p99 was within 1.7\% of the best measured value. In comparison,
+TKT-Raft's default $B=128$ had 52\% higher p99, while $B=1$ had about 5.6 times the best p99.
+The models thus made a useful choice, but gave no improvement over the proposal's fixed-size
+Baseline~1. Testing whether a model can improve on a fixed batch size across loads requires
+measurements at other worker counts with $B>1$.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Method (at $W=1024$) & $B$ chosen & test p99 (ms) & test writes/s & p99 above best\\
+\midrule
+No batching & 1 & 4{,}970 & 213 & +458\%\\
+TKT-Raft default & 128 & 1{,}357 & 791 & +52\%\\
+Best fixed $B$ on development runs (Baseline 1) & 1024 & 905 & 1{,}187 & +1.7\%\\
+Linear, polynomial ridge, $k$-NN, GP (argmin of predicted p99) & 1024 & 905 & 1{,}187 & +1.7\%\\
+\bottomrule
+\end{tabular}
+\caption{Batch size chosen at $W=1024$, scored on the test repetition. The lowest measured test p99
+is 890\,ms at $B=512$. The values at $B=32$, 256 and 1024 are within 2\% of this result.}
+\label{tab:decision}
+\end{table}
+
+\section{Qualitative evaluation}
+
+\subsection{Trends the models captured}
+The worker-count sweep shows throughput saturating near 200 writes/s at $W=8$, after which
+p99 roughly doubles each time $W$ doubles. The GP and polynomial ridge stay within
+$\pm$11\% at every held-out worker count, including the endpoints. The GP predicts 16.6\,ms
+versus a measured 17.1\,ms at $W=1$, and 20.2\,s versus 21.2\,s at $W=4096$.
+
+The batch-size sweep matches the proposal's expectation: p99 falls from 5.2\,s at $B=1$
+to 1.25\,s at $B=16$, then flattens. With $B=16$ held out, the GP predicts 1.37\,s. Its
+largest p99 error is $+23\%$ at $B=1024$, where the prediction moves toward the fitted mean
+at the edge of the range.
+
+\subsection{Why the tree models underestimated latency}\label{sec:trees}
+The random forest and gradient boosting predict only 0.49--0.65 times the measured p99 at
+almost every held-out worker count (Fig.~\ref{fig:loso}, top left). The regular spacing of the
+inputs helps explain this. When $\log_2 W=k$ is held out, its neighbours in the training data
+are $k-1$ and $k+1$. A tree can split at their midpoint, exactly $k$, and scikit-learn sends
+values equal to the threshold to the left branch. The prediction then follows the lower
+neighbour, whose p99 is roughly half as large.
+
+The size and direction of this error depend partly on the evaluation grid: a point between
+grid values could fall into either neighbour's leaf. Even so, the results show a limitation
+of these models for this task. Their piecewise-constant predictions do not follow the smooth
+rise in latency, and they remain flat beyond the training range. At $W=1$, the forest and
+boosting also overestimate throughput by 1.6--1.7 times.
+
+\subsection{The throughput drop at \texorpdfstring{$W\ge2048$}{W >= 2048}}\label{sec:little}
+When $W=2048$ is held out, every model overestimates throughput, by factors ranging from 1.5
+(GP and polynomial ridge) to 2.4 (linear regression). Throughput drops to about 108 writes/s
+there, rather than staying near the 200 writes/s seen at neighbouring settings.
+
+To investigate, I checked the closed-loop relation $X\bar R=W$, where $X$ is throughput and
+$\bar R$ is mean latency. This relation assumes that each worker always has one request
+outstanding. The measured ratio $X\bar R/W$ is 0.97--1.00 at $W\le128$ and 0.89--1.00 in the
+batched runs. With $B=1$, however, it falls to 0.78--0.83 at $W=1024$, 0.38 at $W=2048$ and
+0.44--0.52 at $W=4096$. The latter values suggest that only 38--52\% of workers have a request
+outstanding on average, assuming the measurements cover the same interval.
+
+One possible explanation is that client processing or server connection handling delays
+requests before they reach the leader's batch queue. If so, $W$ overstates the load at the
+leader. The models have little evidence from which to predict this change at a held-out
+setting. For an online controller, these results support logging the actual number of
+requests waiting at the leader, as proposed, rather than relying on worker count alone.
+
+\begin{figure}[t]
+\centering
+\begin{minipage}[b]{0.43\linewidth}\centering
+\includegraphics[width=\linewidth]{bimodal.png}
+\caption{Throughput of every run at $W=1024$. At $B\ge32$, throughput
+falls into two groups, around 1{,}170--1{,}200 and 730--930 writes/s. Repetitions at the same
+batch size can fall in different groups.}
+\label{fig:bimodal}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.54\linewidth}\centering\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+$W$ & $B$ & Linear & Forest & $k$-NN & GP ($\pm$std)\\
+\midrule
+1 & 1 & 12 & 18 & 17 & 17 ($\times1.1$)\\
+1 & 16 & 6 & 18 & 25 & 11 ($\times4.5$)\\
+1 & 1024 & 2 & 18 & 1{,}066 & 92 ($\times16$)\\
+16 & 1024 & 21 & 94 & 1{,}065 & 185 ($\times5.9$)\\
+256 & 64 & 448 & 1{,}090 & 1{,}243 & 441 ($\times1.6$)\\
+\bottomrule
+\end{tabular}
+\captionof{table}{Predicted p99 (ms) at selected settings. The first row is on the measured
+worker-count sweep; the others are outside both sweeps. GP standard deviations in log space
+are expressed as multiplicative factors. Polynomial ridge predicts 0.1\,ms at $(1,1024)$.}
+\label{tab:probe}
+\end{minipage}
+\end{figure}
+
+\subsection{Variation between repeated runs}
+At $W=1024$ and $B\ge32$, throughput falls into two groups: roughly 1{,}170--1{,}200 writes/s
+and 730--930 writes/s (Fig.~\ref{fig:bimodal}). Changing $B$ does not explain the difference.
+For example, the three runs at $B=512$ produced 726, 1{,}181 and 1{,}202 writes/s. This
+variation accounts for much of the repetition error in Table~\ref{tab:loso} and most of the
+1\,s classification errors, since the two groups fall on opposite sides of the latency target.
+With only $(W,B)$ as inputs, a model cannot distinguish the groups and tends to predict
+between them.
+
+I suspect the difference depends on which replica becomes leader, given the disk mismatch
+found earlier. This remains a hypothesis; I still need to check the server logs on the
+cluster to see whether leader identity explains the two groups.
+
+\subsection{Predictions beyond the measured combinations}
+The measurements cover two lines in the $(W,B)$ plane, crossing at $(1024,1)$. They show how
+latency changes with $W$ at $B=1$ and with $B$ at $W=1024$, but provide little evidence about
+how the two variables interact. The models consequently give very different predictions
+away from those lines (Fig.~\ref{fig:surfaces}, Table~\ref{tab:probe}).
+
+For $W=1$, $B=1024$, predicted p99 ranges from 0.1\,ms with polynomial ridge to 1{,}066\,ms
+with $k$-NN, which draws on nearby measured points at $W=1024$. The request handler suggests
+a different outcome: a partly filled batch is written after a 15\,ms linger timer. With one
+worker, a large batch cannot fill, so I would expect roughly 15\,ms of extra delay, bringing
+p99 from about 17\,ms to 32\,ms. This expectation still needs to be measured.
+
+Linear regression and polynomial ridge instead predict lower latency as $B$ increases,
+because their batch-size examples all come from a heavy load where batching helps. The GP's
+92\,ms prediction also differs from the timer-based estimate, but its uncertainty is much
+larger here: a standard deviation corresponding to a factor of 16, compared with about 1.1
+on the measured lines. This makes the uncertainty estimate useful for deciding where to
+collect more data.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\linewidth]{surfaces.png}
+\caption{Predicted p99 across the $(W,B)$ grid after training on all development runs.
+Orange points mark the 23 measured settings, and black contours mark 1\,s. Predictions are
+similar near the measured lines but diverge elsewhere. The right panel shows GP uncertainty,
+which increases away from the measurements.}
+\label{fig:surfaces}
+\end{figure}
+
+\subsection{Limitations and lessons from the comparison}
+All measurements come from one cluster, one disk type (about 5\,ms per \texttt{fsync}), a
+3\,ms LAN and a write-only workload over 6 keys. I would need new measurements before drawing
+conclusions about reads, WAN deployments or other disks. Coverage of $(W,B)$ is also narrow:
+LOSO evaluates only 23 settings along the two measured lines, while the test set repeats
+training settings. Neither establishes accuracy across the full grid.
+
+For this dataset, the model's fit to the measured trends mattered more than extensive
+hyperparameter tuning. The GP followed the smooth curves better than the tree models, and
+its uncertainty estimates highlighted gaps in the data. I will use it for the next stage,
+while checking whether this advantage holds with more measurements.
+
+The batch-size decision remains a limitation of the current result. The learned models did
+not beat the best fixed batch size (Table~\ref{tab:decision}), and I have not tested the
+proposal's online success criteria: fewer seconds above the latency target than Baseline~1
+and throughput comparable to Baseline~2.
+
+\section{Work planned for the final submission}\label{sec:next}
+\begin{enumerate}
+\item \textbf{Measure more combinations of load and batch size.} Based on the gaps in coverage
+  and the GP uncertainty map (Fig.~\ref{fig:surfaces}), I plan to measure all combinations of
+  $W\in\{1,4,16,64,256\}$ and $B\in\{1,4,16,64,1024\}$, with 3 repetitions each. These
+  75 runs would take about 50 minutes of cluster time and directly test the expected
+  light-load delay.
+\item \textbf{Investigate the two throughput groups.} I will record the elected leader for
+  each run and check whether it explains the difference. Depending on the result, I can
+  include leader identity as a feature or address the underlying cause.
+\item \textbf{Repeat the evaluation with the larger dataset.} I will use the same
+  \texttt{build\_dataset.py} and \texttt{experiments.py} pipeline, holding out an entire
+  worker count for the final test.
+\item \textbf{Complete runtime control if time permits.} Runtime batch-size changes and the
+  per-second controller are still unfinished. If I cannot complete them before submission,
+  the final report will explicitly limit the evaluation to offline batch-size selection
+  against Baseline~1.
+\end{enumerate}
+The code, data and requirements are in \texttt{coen6314-model/}.
+To reproduce the results, \texttt{build\_dataset.py} parses the raw client logs,
+\texttt{experiments.py} runs the evaluation, and \texttt{make\_figs.py} produces the figures.
+The evaluation takes about 13 minutes with sequential grid search or 2.5 minutes in parallel
+on 16 cores.
+
+\end{document}

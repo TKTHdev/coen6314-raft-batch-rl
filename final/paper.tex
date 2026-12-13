@@ -1,0 +1,671 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{../figs/}{figs/}}
+\newcommand{\RES}[1]{\textcolor{red}{[#1]}}
+
+\begin{document}
+
+\title{Learning to Set the Batch Size of Raft Log Replication at Runtime}
+
+\author{\IEEEauthorblockN{Harunari Takata}
+\IEEEauthorblockA{COEN 6314 Applied Machine Learning, Fall 2026 (individual project)\\
+Concordia University, Montreal, Canada}}
+
+\maketitle
+
+\begin{abstract}
+A Raft leader groups client writes into batches so that one \texttt{fsync} and one replication
+round serve many requests. Larger batches raise throughput but make requests wait, and the best
+batch size depends on a load that changes at runtime. I added runtime batch-size control and
+per-second instrumentation to TKT-Raft, my Go implementation of Raft, and asked whether a tabular
+Q-learning controller (halve, keep or double the batch size every second) beats the best fixed
+batch size and an AIMD rule. An offline study of 71 runs first showed that a Gaussian process
+predicts p99 latency within run-to-run noise on measured settings, but that a static model of load
+and batch size cannot drive a controller. On a held-out load pattern, the controller trained online
+on a real cluster had the highest throughput in every repetition (50\% more than AIMD at the same
+violation share) but did not reduce the share of seconds over the 50\,ms target below that of the
+best fixed batch size (45.2\% against 39.3\%). The analysis explains why: the load alone decides
+whether a second violates the target, leaving less than one percentage point of room for any
+controller, and a few rarely visited cells of the Q table trap the batch size under overload. A
+second iteration that shares evidence between neighbouring states removed the trap: on a new load
+ramp it raised the batch size to 1{,}024 under overload and had the highest throughput and reward,
+while violations stayed at the level set by the load. Code and data are released with the report.
+\end{abstract}
+
+\section{Introduction}
+State-machine replication protocols such as Raft~\cite{ongaro2014raft} order client commands in a
+replicated log. The leader appends each command to its local log, makes it durable with an
+\texttt{fsync}, sends it to the followers, and answers the client once a majority has stored it.
+Both the disk write and the replication round have a fixed cost per call, so implementations
+\emph{batch}: the leader collects up to $B$ requests and writes and replicates them together.
+Batching is a classic trade-off, the same one as Nagle's algorithm in TCP~\cite{nagle1984rfc896}.
+Under heavy load, a larger $B$ spreads the fixed costs over more requests and raises throughput.
+Under light load, a batch does not fill, and requests wait for a timer before they are written.
+
+The best $B$ therefore depends on the load, and the load changes while the system runs. A single
+value chosen offline is wrong for part of every run. This project asks whether a learned controller
+can choose $B$ every second, and whether it beats the two policies an engineer would deploy
+instead: the best fixed $B$ found by trying every value, and an AIMD rule like the one Clipper
+uses for batching in model serving~\cite{crankshaw2017clipper}.
+
+The contributions are:
+\begin{itemize}
+\item Runtime batch-size control and per-second instrumentation (queue length, arrival and reply
+  rates, leader-side latency percentiles, \texttt{fsync} time) for TKT-Raft, plus a closed-loop
+  client that follows a load schedule and logs client-side latency every second.
+\item An offline study of how load and batch size determine p99 latency and throughput: eight
+  regressors, nested leave-one-setting-out validation, and an error analysis that explains where
+  and why models fail (Section~\ref{sec:offline}).
+\item A tabular Q-learning controller~\cite{watkins1992q}, trained online on a real cluster and
+  evaluated against the two baselines on a held-out load pattern
+  (Sections~\ref{sec:rl}--\ref{sec:eval}).
+\item A qualitative analysis of the learned policy, its failures, and the limits of the evidence
+  (Section~\ref{sec:insights}).
+\end{itemize}
+
+\section{Background and Related Work}\label{sec:related}
+\textbf{Batching in Raft.} Raft~\cite{ongaro2014raft} leaves batching to the implementation.
+TKT-Raft writes a batch when it holds $B$ requests or when a 15\,ms linger timer, started by the
+first request of the batch, expires. Every batch costs one \texttt{fsync} on the leader and one
+\texttt{AppendEntries} round to the followers. A batch that never fills therefore adds up to 15\,ms
+to every request in it.
+
+\textbf{Adaptive batching.} Clipper~\cite{crankshaw2017clipper} sets the batch size of each model
+with AIMD: it increases the batch additively while a latency objective is met and backs off
+multiplicatively when it is missed. Nagle's algorithm~\cite{nagle1984rfc896} holds small TCP
+segments until earlier data are acknowledged. Both are hand-designed feedback rules. The AIMD
+baseline here (Section~\ref{sec:baselines}) follows the same idea with multiplicative steps.
+
+\textbf{Reinforcement learning for systems.} Q-learning~\cite{watkins1992q,sutton2018rl} learns
+action values $Q(s,a)$ from transitions without a model of the environment, and it is off-policy:
+transitions collected under one policy can train another. Experience replay~\cite{lin1992replay}
+reuses stored transitions, and fitted Q iteration~\cite{ernst2005fqi} learns from a fixed batch of
+them. DeepRM~\cite{mao2016deeprm} showed that RL can learn resource-management policies that
+match or beat heuristics. Closest in spirit, DYNAMIX~\cite{dai2025dynamix} uses PPO to adapt the
+per-worker batch size of distributed model training from network, resource and training-progress
+signals; there the batch size trades statistical efficiency against communication, whereas here it
+trades the latency of individual requests against throughput. This project applies the simplest member of this family, a Q table over
+a small discretized state, to a single knob in a real system, where every step costs one second
+of cluster time.
+
+\section{System, Data and Instrumentation}\label{sec:data}
+\subsection{TKT-Raft and the clusters}
+TKT-Raft is my Go implementation of Raft with a key-value state machine, persistent log, leader
+election, and leader-side write batching. All experiments use 3 replicas and 1 client machine, each
+a VM with 4 vCPUs, connected by a LAN. Two clusters were used:
+\begin{itemize}
+\item \textbf{Cluster A} (offline study, Section~\ref{sec:offline}): about 3\,ms round trips and an
+  \texttt{fsync} of 4.5--5.3\,ms on the disk that holds the log.
+\item \textbf{Cluster B} (reinforcement learning, Sections~\ref{sec:rl}--\ref{sec:eval}): about
+  0.6\,ms round trips and an \texttt{fsync} of 0.2\,ms (median of 200 synced 1.6\,KB writes on each
+  replica).
+\end{itemize}
+Both clusters emulate wide-area delays for other experiments. Before every experiment the driver
+removes the emulated delay on the four machines it uses, checks that every pair is below 5\,ms, and
+restores the delay afterwards. The workload is write-only: each request writes a 1.5\,KB value to
+one of 6 keys. Reads skip the \texttt{fsync} and would change the results for reasons unrelated
+to $B$.
+
+\subsection{Measurement and data quality}
+Most of the data-collection effort went into making the measurements trustworthy. Four problems
+were found and fixed before any data were kept:
+(i) leftover emulated WAN delays (100--160\,ms) on the first sweep;
+(ii) a slow root disk (51--104\,ms per \texttt{fsync}), fixed by moving the log to a local disk;
+(iii) one machine with a 20$\times$ faster disk, which made results depend on which replica won the
+election (303 against 3{,}848 writes/s at the same setting), fixed by using three machines with
+matching disks; and
+(iv) a client that dropped slow requests and a server that abandoned requests after 5\,s, so that
+under load the slowest requests vanished from the data. The final client discards a warm-up
+period, records the latency of every request, and waits for requests still in flight; the server
+no longer times requests out.
+
+\subsection{Runtime control and per-second data}
+For this project I added three things to TKT-Raft:
+\begin{itemize}
+\item \textbf{Runtime batch size.} An HTTP endpoint on each replica sets $B$ while the replica
+  runs. The batching loop applies a new $B$ immediately and writes the pending batch at once if it
+  is already large enough.
+\item \textbf{Per-second statistics.} A second endpoint returns cumulative counters (arrivals,
+  replies, batches, batched entries, time spent in log append and \texttt{fsync}), the current
+  queue length (requests waiting in the channel, in the batch being filled, or appended and waiting
+  for commit), and leader-side latency percentiles since the previous read.
+\item \textbf{Scheduled closed-loop client.} The client runs up to $W_{\max}$ workers; a schedule
+  sets how many are active in each phase. Every wall-clock second it writes the number of requests
+  that completed in that second and their latency percentiles. Seconds in which no request
+  completes are kept as stalls.
+\end{itemize}
+A controller process on the client machine reads the statistics of every replica once per
+wall-clock second, identifies the leader, logs the observation, and sets $B$ for the next second.
+Fig.~\ref{fig:arch} shows the resulting control loop.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  box/.style={draw=black!60, rounded corners=1pt, align=center, inner sep=2.5pt, minimum height=6mm},
+  arr/.style={-{Latex[length=1.6mm]}, black!70}, ctl/.style={-{Latex[length=1.6mm]}, blue!70!black, dashed}]
+\node[box] (cl) at (0,0) {closed-loop\\client\\$W(t)$ workers};
+\node[box] (ch) at (1.75,0) {request\\channel};
+\node[box] (bt) at (3.3,0) {batcher: flush\\at $B$ or 15\,ms};
+\node[box] (ap) at (5.2,0) {log append\\+ \texttt{fsync}};
+\node[box] (rep) at (5.2,-1.25) {AppendEntries\\to 2 followers};
+\node[box] (cm) at (3.3,-1.25) {commit +\\apply};
+\node[draw=black!40, dotted, inner sep=3pt, fit=(ch)(bt)(ap)(rep)(cm), label={[font=\scriptsize]above:leader}] (ld) {};
+\node[box, fill=blue!5] (ct) at (1.75,-2.55) {controller, every 1\,s\\($Q$ table or baseline)};
+\draw[arr] (cl) -- (ch); \draw[arr] (ch) -- (bt); \draw[arr] (bt) -- (ap); \draw[arr] (ap) -- (rep);
+\draw[arr] (rep) -- (cm);
+\draw[arr] (cm.west) -- node[above, font=\tiny, pos=0.75]{reply} (0,-1.25) -- (cl.south);
+\draw[ctl] (rep.south) |- node[above, font=\tiny, pos=0.75]{\texttt{GET /stats}} (ct.east);
+\draw[ctl] (ct.north) -- (1.75,-0.62) -| node[above, font=\tiny, pos=0.25]{\texttt{/batch?b=}$B$} (bt.south);
+\end{tikzpicture}
+\caption{Write path of the leader and the control loop. Every second the controller reads the
+leader's counters (queue length, replies, latency percentiles) and sets the batch size $B$ for the
+next second.}
+\label{fig:arch}
+\end{figure}
+
+\section{Offline Study: What the Batch Size Does}\label{sec:offline}
+Before building a controller, I studied the static relation between load, batch size and
+performance on cluster A. Each of 71 runs fixes the number of closed-loop workers $W$ and $B$ for
+20\,s (10\,s warm-up, 10\,s measured) and yields one row: p99 latency and throughput. The runs lie on
+two lines of the $(W,B)$ plane: $W=1,\dots,4096$ at $B=1$, and $B=1,\dots,1024$ at $W=1024$, with 3
+repetitions per setting (2 for $B=4$, after an ssh failure).
+
+\subsection{Models and validation}
+Inputs are $(\log_2 W, \log_2 B)$; targets are $\log_{10}$ p99 latency and $\log_{10}$ throughput,
+so that errors are relative. Repetitions 1 and 2 (47 runs, 23 settings) form the development set
+and repetition 3 (24 runs) the test set. Because the test runs repeat training settings, the
+honest estimate for a new setting comes from nested cross-validation grouped by setting: the outer
+loop leaves one setting out (both repetitions together), and a 5-fold grouped inner loop selects
+hyperparameters. I compared the training mean, linear regression, polynomial ridge, $k$-nearest
+neighbours, a decision tree, a random forest~\cite{breiman2001rf}, gradient
+boosting~\cite{friedman2001gbm} and a Gaussian process (GP) with an anisotropic RBF kernel and a
+noise term~\cite{rasmussen2006gp}, all in scikit-learn~\cite{pedregosa2011sklearn}.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Offline study: nested leave-one-setting-out error on unseen settings (log$_{10}$ RMSE;
+0.05 is a typical factor of 1.12).}
+\label{tab:offline}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Model & p99 & MdAPE & Tput & MdAPE\\
+\midrule
+Mean & 0.843 & 77\% & 0.385 & 65\%\\
+Linear & 0.136 & 24\% & 0.186 & 20\%\\
+Polynomial ridge & 0.069 & 5.9\% & 0.115 & 20\%\\
+$k$-NN & 0.130 & 11\% & 0.110 & 11\%\\
+Decision tree & 0.230 & 43\% & 0.162 & 21\%\\
+Random forest & 0.191 & 37\% & 0.116 & 15\%\\
+Gradient boosting & 0.217 & 43\% & 0.122 & 14\%\\
+Gaussian process & \textbf{0.053} & 6.3\% & \textbf{0.103} & 11\%\\
+\midrule
+Run-to-run noise & 0.077 & 5.6\% & 0.079 & 6.8\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{loso_curves.png}
+\caption{Offline study, leave-one-setting-out predictions: every line point comes from a model that
+never saw that setting. Gray: measured runs. Left: $W$ sweep at $B=1$; right: $B$ sweep at
+$W=1024$. The random forest runs about $2\times$ low along the whole $W$ sweep.}
+\label{fig:loso}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{surfaces.png}
+\caption{Offline study: predicted p99 over the whole $(W,B)$ plane, trained on all development runs.
+Orange: the 23 measured settings; black line: 1\,s. The models agree near the two measured lines
+and disagree elsewhere; the Gaussian-process standard deviation (right) grows with the distance
+from the data.}
+\label{fig:surfaces}
+\end{figure*}
+
+\subsection{Results and what they mean for control}
+Table~\ref{tab:offline} shows that the GP predicts unseen settings within the run-to-run noise
+(p99 error 0.053 against a noise floor of 0.077). On the test repetition the GP equals a lookup
+table that returns the mean of the same setting (0.060 against 0.062): on measured settings no
+model beats the noise. Four findings shaped the controller design.
+
+\textbf{Batching pays off by a factor of 5 under load.} At $W=1024$, p99 falls from 4.97\,s at
+$B=1$ to 0.91\,s at $B=1024$, and throughput rises from 213 to 1{,}187 writes/s. Gains stop near
+$B=16$--32.
+
+\textbf{Tree ensembles cannot interpolate a smooth trend.} Random forest and gradient boosting
+predict p99 about 2$\times$ too low at every held-out $W$ (Fig.~\ref{fig:loso}). A held-out $\log_2 W = k$ lies exactly at
+the split threshold between its neighbours $k\pm1$, so the tree returns the lower neighbour, whose
+p99 is half as large. Trees are step functions; they cannot follow a quantity that doubles with
+every doubling of $W$.
+
+\textbf{The inputs miss part of the state.} The closed-loop identity $X\bar R=W$ (Little's
+law~\cite{little1961}) holds for $W\le128$ but drops to 0.38--0.52 at $W\ge2048$: fewer than half
+of the workers have a request outstanding, and throughput falls from 200 to 108 writes/s. In
+addition, from $B=32$ on, runs at the same setting fall into two throughput clusters (about 1{,}180
+against 730--930 writes/s) that $(W,B)$ cannot explain. Both point to the same lesson: the number of
+requests actually waiting at the leader, not $W$, is the quantity a controller should observe.
+
+\textbf{Predictions off the measured lines are unreliable} (Fig.~\ref{fig:surfaces}). At
+$(W,B)=(1,1024)$, never measured, the models predict p99 between 0.1\,ms and 1{,}066\,ms. The linger timer implies about 32\,ms. Only the
+GP signals the problem, with a predictive standard deviation of a factor of 16.
+
+A static model of $(W,B)$ thus cannot drive a controller on its own: its inputs are not what the
+leader sees, and it has no data where the decision matters. This motivates learning directly from
+per-second interaction, with the leader's own observations as the state.
+
+\section{Reinforcement-Learning Controller}\label{sec:rl}
+\subsection{Markov decision process}
+\begin{itemize}
+\item \textbf{Step:} one wall-clock second.
+\item \textbf{State} $s=(q,b,\ell)$, all observed at the leader: $q$ is the queue length in
+  log$_2$ buckets ($\le1, 2$--$3, 4$--$7,\dots,\ge512$; 10 bins), $b=\log_2 B\in\{0,\dots,10\}$, and
+  $\ell$ is the leader-side p99 latency of the last second in 3 bins ($<25$\,ms, 25--50\,ms,
+  $>50$\,ms). There are 330 states.
+\item \textbf{Actions:} halve, keep or double $B$, clipped to $[1,1024]$.
+\item \textbf{Reward} for the action taken at second $t$, computed from the leader's window
+  $[t,t+1)$:
+  \begin{equation}
+    r = \frac{X}{5000} - \min\!\Big(2,\ \frac{\max(0,\ p_{99} - 50\,\text{ms})}{50\,\text{ms}}\Big),
+  \end{equation}
+  where $X$ is replies per second and $p_{99}$ the leader-side p99 latency. The first term is the
+  throughput normalized by its maximum (5{,}000 writes/s, just above the largest per-second
+  throughput measured on cluster B); the second penalizes exceeding the 50\,ms target from the
+  proposal, capped so that one very slow second does not dominate. A first training attempt that
+  normalized by 1{,}500 was stopped after two runs: on this fast disk the throughput term reached 3
+  and outweighed the latency penalty. Its data are not used.
+\end{itemize}
+The leader cannot see client-side latency, so the reward uses leader-side latency, which omits the
+network round trip (0.6\,ms here). Evaluation uses the client's view.
+
+\subsection{Learning}
+The controller keeps a Q table and updates it after every step:
+$Q(s,a) \leftarrow Q(s,a) + \alpha\,[\,r + \gamma \max_{a'} Q(s',a') - Q(s,a)\,]$, with $\alpha=0.1$
+and $\gamma=0.9$ (an effective horizon of about 10\,s, longer than the time a queue takes to drain).
+It acts $\varepsilon$-greedily. Unseen states default to ``keep''. No transition is formed across a
+leader change or across a window whose length is not 0.5--1.5\,s.
+
+Training ran online on cluster B in 10 runs that share one Q table, with $\varepsilon$ =
+1.0, 1.0, 0.7, 0.5, 0.4, 0.3, 0.2, 0.2, 0.1, 0.1. Each run starts at $B=16$ and follows a
+training schedule: 10\,s at $W=16$, then each of $W=1,2,4,\dots,1024$ for 12\,s in a random order (a
+different seed per run). Because Q-learning is off-policy, I also kept the transitions of the
+fixed-$B$ runs used for Baseline~1. After training, the final table was obtained by replaying all
+training transitions for 200 sweeps in random order (experience replay~\cite{lin1992replay}). This
+rule was fixed before any test run.
+
+\subsection{Baselines}\label{sec:baselines}
+\textbf{Baseline 1 (best fixed $B$).} Six fixed-$B$ runs ($B=1,4,16,64,256,1024$) on a training
+schedule; the $B$ with the fewest seconds over the target wins, ties broken by throughput.
+\textbf{Baseline 2 (AIMD).} Every second: halve $B$ if the leader-side p99 exceeds 50\,ms; double it
+if p99 is below 40\,ms (80\% of the target) and more requests are waiting than $B$; otherwise keep it.
+For context, $B=1$ (no batching) and $B=1024$ are also reported.
+
+\section{Evaluation}\label{sec:eval}
+\subsection{Setup}
+\textbf{Held-out load pattern.} The test schedule starts with 10\,s at $W=16$ and then holds each
+of $W=3,12,48,192,768,96,24,6,384$ for 15\,s (145\,s per run). None of these levels is a power of
+two, so none appeared in training, and the order mixes rising and falling steps. The pattern was
+fixed before training started and was not changed after any result was seen.
+
+\textbf{Policies and runs.} Five policies ran on this pattern: the greedy Q-learning policy (the
+replayed table, $\varepsilon=0$, no learning), Baseline~1 with the $B$ selected on the training
+runs, AIMD, $B=1$ and $B=1024$. The policies were interleaved: one run of each, in a fixed order,
+then the next repetition, for 3 repetitions and 15 runs. Every run starts from a fresh cluster at
+$B=16$, so no state carries over between runs.
+
+\textbf{Metrics.} The unit of evaluation is one second of the client's log. A second
+\emph{violates} the target if the client-side p99 of the requests that completed in it exceeds
+50\,ms, or if no request completed (a stall). I report the share of violating seconds, the mean
+throughput (completed requests per second), and the mean reward as the controller computed it.
+The first 10\,s of a run (warm-up) are excluded, as are the second of a leader change and the 3
+seconds after it. No leader change occurred in any test run, so 135 seconds of every run were evaluated. The proposal's success criterion has two parts:
+(a) fewer violating seconds than Baseline~1, and (b) at least AIMD's throughput at an equal or
+lower violation share.
+
+\textbf{Baseline~1 selection.} On the six training runs with fixed $B$
+(Table~\ref{tab:b1}), $B=64$ and $B=256$ tie at 39.1\% violating seconds; the tie-break by
+throughput selects $B=256$. The spread across all six values is only 39.1--47.4\%, a first sign
+that the violation share depends far more on the load than on $B$.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Baseline~1 selection: fixed-$B$ runs on a training schedule (cluster B, 133 evaluated
+seconds each).}
+\label{tab:b1}
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+$B$ & Seconds over 50\,ms & Throughput (writes/s) & Mean reward\\
+\midrule
+256 & \textbf{39.1\%} & 1{,}617 & $-0.146$\\
+64 & 39.1\% & 1{,}611 & $-0.155$\\
+16 & 39.8\% & 1{,}886 & $-0.120$\\
+1024 & 39.8\% & 1{,}582 & $-0.169$\\
+1 & 46.6\% & 1{,}967 & $-0.182$\\
+4 & 47.4\% & 1{,}877 & $-0.139$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Results}
+Table~\ref{tab:test} summarizes the 15 test runs. Fig.~\ref{fig:bylevel} breaks them down by load
+level, and Fig.~\ref{fig:timeseries} shows one repetition second by second.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Held-out test on cluster B: mean $\pm$ standard deviation over 3 repetitions (135
+evaluated seconds per run). Violation: client p99 above 50\,ms, or a stall.}
+\label{tab:test}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Policy & Violating s & Writes/s & Reward & Mean $B$\\
+\midrule
+Q-learning (greedy) & 45.2 $\pm$ 0.0\% & \textbf{2{,}208} $\pm$ 96 & $-0.127$ & 6\\
+Baseline 1: fixed $B=256$ & \textbf{39.3} $\pm$ 7.8\% & 1{,}977 $\pm$ 177 & $\mathbf{-0.092}$ & 256\\
+Baseline 2: AIMD & 45.2 $\pm$ 0.0\% & 1{,}474 $\pm$ 65 & $-0.306$ & 18\\
+$B=1$ & 45.2 $\pm$ 0.0\% & 1{,}881 $\pm$ 116 & $-0.257$ & 1\\
+$B=1024$ & 44.9 $\pm$ 0.4\% & 1{,}727 $\pm$ 75 & $-0.200$ & 1024\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Violations.} Four of the five policies violate the target in 45.2\% of the evaluated seconds
+in every repetition. This share is set by the pattern: the four levels with $W\ge96$ (60 of the 135
+seconds) exceed 50\,ms under every policy, and almost nothing else does. Only Baseline~1 escapes
+part of this floor, and only sometimes: with $B=256$ the client p99 at $W=96$ and $W=192$ stays
+just under 50\,ms in some seconds, giving 30.4\%, 45.2\% and 42.2\% in the three repetitions.
+Criterion~(a), fewer violating seconds than Baseline~1, is \textbf{not met}: the learned policy
+violates in 45.2\% of the seconds against 39.3\%.
+
+\textbf{Throughput.} The learned policy has the highest throughput in every repetition (2{,}200,
+2{,}307 and 2{,}116 writes/s). It violates in the same share of seconds as AIMD and serves 50\%
+more requests (2{,}208 against 1{,}474 writes/s), so criterion~(b) is \textbf{met}. Its lead over
+Baseline~1 (12\%) is not larger than the spread of Baseline~1 across repetitions, and should not be
+read as a win.
+
+\textbf{Where the policies differ.} The breakdown by level (Fig.~\ref{fig:bylevel}) shows two
+regimes. With $W\le24$ the learned policy keeps $B$ at 1--2 and serves 1{,}952 writes/s on
+average, against 669 for $B=256$: a factor of 2.9. Its median client p99 at $W=3$ is 5.0\,ms
+against 18.0\,ms, because requests no longer wait for the linger timer. This is essentially what
+$B=1$ does (1{,}893 writes/s at $W\le24$). With $W\ge96$ the order reverses: $B=256$ serves
+3{,}108 writes/s and the learned policy 2{,}383, because the learned policy never raises $B$ above 8
+(Fig.~\ref{fig:timeseries}, middle). At $W=384$ and $W=768$ it alternates between $B=4$ and
+$B=8$ every second. AIMD is worst at high load: it halves $B$ down to 1 as soon as the p99 exceeds
+the target, and serves fewer requests than any other policy (1{,}947 writes/s at $W\ge96$).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{rl_by_level.png}
+\caption{Held-out test, by load level (3 repetitions pooled). Left: share of seconds over the
+target; right: throughput. At $W\ge96$ every policy violates in almost every second. At low load
+the learned policy behaves like $B=1$ and serves up to $7\times$ more requests than $B=256$; at high
+load $B=256$ serves the most.}
+\label{fig:bylevel}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{rl_timeseries.png}
+\caption{Held-out test, repetition 1, second by second. Top: active workers. Middle: batch size
+chosen by each policy. Bottom: client p99 (log scale). The learned policy (blue) drops to $B=1$ at
+low load, which cuts p99 from about 20\,ms to 5\,ms at $W=3$, but alternates between $B=4$ and
+$B=8$ at $W=384$ and $W=768$. AIMD (orange) falls to $B=1$ whenever the load is high.}
+\label{fig:timeseries}
+\end{figure*}
+
+\subsection{Second iteration: a smoothed table on a gradual ramp}\label{sec:ramp}
+The analysis in Section~\ref{sec:insights} traced the high-load failure to a few noisy cells. As a
+second iteration, decided after the first test, I built a v2 table from the \emph{same} training
+transitions with kernel-based fitted Q iteration~\cite{ormoneit2002kbrl,ernst2005fqi}: at every
+iteration, the value of an action in a state is the weighted mean of the Bellman targets of that
+action in the state and its neighbours that differ by one queue bin and/or one batch-size bin
+(weights 1, 0.5 and 0.25). The kernel was fixed before any v2 run, and no new training run was made.
+The smoothed table covers 281 states (v1: 188) and agrees with v1 on 53\% of the shared states.
+Because the first test pattern had already been seen, v2 was evaluated on a new scenario closer to a
+daily load curve: a gradual ramp in 10\,s steps through
+$W=5,10,20,\dots,640$ and back down to 5 (160\,s per run), with levels used neither in training nor in
+the first test. v2, v1, Baseline~1 ($B=256$) and AIMD ran interleaved, 3 repetitions each.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Second scenario (gradual ramp, 150 evaluated seconds per run): mean $\pm$ standard
+deviation over 3 repetitions.}
+\label{tab:ramp}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Policy & Violating s & Writes/s & Reward\\
+\midrule
+Q-learning v2 (smoothed) & 40.4 $\pm$ 0.7\% & \textbf{2{,}104} $\pm$ 126 & $\mathbf{-0.059}$\\
+Q-learning v1 (table) & 41.5 $\pm$ 1.4\% & 2{,}070 $\pm$ 106 & $-0.075$\\
+Baseline 1: fixed $B=256$ & 40.0 $\pm$ 0.4\% & 1{,}948 $\pm$ 94 & $-0.069$\\
+Baseline 2: AIMD & \textbf{39.3} $\pm$ 1.9\% & 1{,}624 $\pm$ 166 & $-0.189$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{rl_ramp_timeseries.png}
+\caption{Second scenario, repetition 1. The smoothed v2 policy (purple) follows the load: it raises
+$B$ to 1024 at the peak ($W=640$) and lowers it step by step to 1 on the way down. The v1 table
+(blue) also reaches large $B$ on this path, but returns to $B=1024$ at the end, at low load. AIMD
+(orange) again falls to $B=1$ under overload.}
+\label{fig:ramp}
+\end{figure*}
+
+Table~\ref{tab:ramp} and Fig.~\ref{fig:ramp} show the result. All four policies violate the target
+in 39--42\% of the seconds; on this pattern the levels from $W=80$ up are over the target for every
+policy, so violations again do not separate them, and criterion~(a) is again not met (40.4\%
+against 40.0\%). In throughput, v2 is first (2{,}104 writes/s, 8\% above Baseline~1 and 30\% above
+AIMD) and has the best mean reward; its violation share is 1.1 points above AIMD's, within one
+standard deviation of AIMD's spread.
+
+The behaviour changed where the analysis predicted. Under overload v2 now raises the batch size: at
+$W=640$ its median $B$ is 1024 and it serves 2{,}977 writes/s, as many as $B=256$ (2{,}968). At the
+start of the ramp it keeps $B$ at 1--4 and serves 3.8$\times$ more than $B=256$ at $W=5$ (1{,}165
+against 305 writes/s). Two weaknesses remain. On the way up, v2 raises $B$ late, staying at 16--128
+between $W=80$ and 320, where $B=256$ serves up to 30\% more. On the way down it lowers $B$ one step
+at a time and reaches small values only at the last level. The v1 table, in contrast, did not
+oscillate on this path but returned to $B=1024$ at the end of the ramp, which cost it the low-load
+gain (279 against 929 writes/s for v2 at the final $W=5$). The behaviour of a tabular policy thus
+depends on the path the load takes through its state space, and smoothing made it more consistent.
+
+\section{Qualitative Evaluation and Insights}\label{sec:insights}
+The numbers in Section~\ref{sec:eval} say \emph{whether} the controller worked. This section asks
+\emph{why} it behaved as it did, using the training data, the learned table and the per-second
+logs.
+
+\subsection{The load decides violations; $B$ decides throughput}
+Fig.~\ref{fig:headroom} breaks the six fixed-$B$ training runs down by load level. With $W\le32$
+no batch size violates the target, apart from the single transition second at a level change; with
+$W\ge128$ every batch size violates it in nearly every second. Only $W=64$ depends on $B$: 92\% of
+seconds violate at $B=1$ and 15\% at $B=16$. In a closed loop, latency is at least
+$W/X_{\max}$~\cite{little1961}: with $X_{\max}\approx3{,}000$ writes/s, 128 workers already imply
+about 43\,ms on average, and the tail is higher. No batch size can break that bound.
+
+This has a direct consequence for the success criterion. An oracle that knew the load level and
+picked the best fixed $B$ for each level would violate in 38.3\% of training seconds,
+against 39.1\% for the best single $B$. Criterion~(a) therefore leaves less than one percentage
+point of room for \emph{any} controller on this cluster. The room is in throughput at low load:
+at $W=1$, $B=1$ serves 1{,}047 writes/s and $B=256$ serves 102, because with one worker a batch
+never fills and every request waits for the 15\,ms linger timer. A metric that counts seconds over
+50\,ms cannot see this loss, since 15\,ms is well inside the target.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.86\textwidth]{rl_headroom.png}
+\caption{Training runs with fixed $B$, broken down by load level. Left: share of seconds whose
+client p99 exceeds 50\,ms. Right: throughput. Violations are set by the load: no $B$ helps at
+$W\ge128$ and none is needed at $W\le32$. Throughput at low load depends on $B$ by up to
+10$\times$.}
+\label{fig:headroom}
+\end{figure*}
+
+\subsection{What the agent learned}
+Fig.~\ref{fig:policy} shows the greedy action of the replayed table in every state. One rule is
+clear and correct: when the leader's p99 is below 25\,ms, \emph{halve} $B$ in most states. Low
+latency means low load, where batches do not fill and the linger timer is the main delay. This
+rule is the source of the throughput gain at low load in Fig.~\ref{fig:bylevel}. When the leader's
+p99 exceeds 50\,ms and the queue is long, the table leans towards \emph{double}, which matches the
+offline finding that batching pays under load. But the high-load part of the map is a patchwork:
+neighbouring states disagree, and many states were never visited (white).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{rl_policy_map.png}
+\caption{Greedy action of the replayed Q table for every state, one panel per leader-p99 bin. Rows:
+queue length bin; columns: $\log_2 B$. Numbers: training transitions that start in the state.
+White: never visited (the controller keeps $B$).}
+\label{fig:policy}
+\end{figure*}
+
+\subsection{Why the high-load policy is noise}
+In the states with a long queue ($\ge64$) and a leader p99 above 50\,ms, the mean reward that
+follows each action is $-2.57$ (keep, $n=465$), $-2.69$ (double, $n=164$) and $-3.37$ (halve,
+$n=134$), with a standard deviation of about 3 in each case.\footnote{Rewards computed without the
+penalty cap, to show the full size of the penalties.} The difference between keeping and doubling
+is a twentieth of the noise. Most of the variation in the reward comes from the load level and the
+queue it has built, not from the action of the last second. One doubling changes $B$ by a factor
+of 2 for one second, and its effect on the next window is small compared with the effect of 768
+workers against 192. The table learns the value of the \emph{state}, and the action differences
+inside it are left to chance. Coverage makes this worse: the training data contain 2{,}237
+transitions, the median visited state was seen 8 times, and 72 of the 188 visited states fewer
+than 5 times.
+
+\textbf{A few noisy cells are enough to trap $B$.} The signal is not absent. At $W\ge96$, starting
+from $B\le16$, the throughput of the next second rises by 229 writes/s on average after a doubling,
+by 70 after keeping $B$, and falls by 127 after a halving; the fixed-$B$ runs confirm that $B\ge16$
+serves 35\% more than $B=1$ under overload. Accordingly, the table chooses ``double'' in 60\% of the
+high-load states with $B\le16$. But a tabular policy is only as good as the cells it actually
+visits. In the test, the state (queue $\ge512$, $B=4$, slow) says double, and the state it leads to,
+(queue $\ge512$, $B=8$, slow), says halve: its three action values rest on 6 transitions each, and
+noise put ``halve'' first. The policy therefore oscillates between $B=4$ and $B=8$
+(Fig.~\ref{fig:timeseries}). Three other visited states say ``keep'' at $B\le8$. Each cell is
+estimated independently, so neighbouring cells cannot correct each other.
+
+\textbf{The penalty cap is not the cause.} The reward in Section~\ref{sec:rl} caps the penalty at
+2, while the proposal specified an uncapped penalty. Because the logs keep the throughput and the
+leader p99 of every window, I recomputed every reward without the cap and replayed the table
+again. Only 3.2\% of the visited states change their greedy action, and 0.7\% of the
+decisions taken in the test runs would have changed. I did not run the uncapped table on the
+cluster, and the conclusions do not depend on the cap.
+
+\subsection{Online learning did not improve visibly}
+Fig.~\ref{fig:curve} shows the ten online training runs. As $\varepsilon$ falls from 1.0 to 0.1,
+the share of violating seconds moves between 31\% and 47\% with no trend, and the mean reward
+between $-0.03$ and $-0.22$. Every training run covers the same 11 load levels, so this spread is
+the run-to-run noise of the schedule order and the exploration, and it is as large as any
+difference between policies. The online table after the tenth run and the replayed table agree on
+68\% of the states they share: 1{,}450 seconds of interaction were not enough for the online
+updates (step size 0.1) to settle.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{rl_learning_curve.png}
+\caption{Online Q-learning on cluster B: mean reward and share of violating seconds in each of the
+10 training runs ($\varepsilon$ falls from 1.0 to 0.1). No trend is visible above the run-to-run
+noise.}
+\label{fig:curve}
+\end{figure}
+
+\subsection{AIMD fails in the opposite direction}
+AIMD halves $B$ whenever the leader's p99 exceeds the target. That rule assumes that latency comes
+from waiting for a batch to fill, which is true only at low load. Under closed-loop overload the
+latency is queueing: $R\approx W/X$. Halving $B$ lowers $X$, which raises $R$, which triggers
+another halving, until $B=1$ (Fig.~\ref{fig:timeseries}). The rule has positive feedback exactly
+where a controller is needed most. Clipper~\cite{crankshaw2017clipper} uses AIMD in an open-loop
+setting where requests that miss their deadline can be dropped; a closed-loop replicated log can
+drop nothing.
+
+\subsection{The reward measures a proxy}
+The controller sees only the leader's latency, from the arrival of a request at the leader to its
+reply. The evaluation uses the client's latency. On this LAN the two agree closely: they classify 97.4\% of the test seconds the same way (above or below 50\,ms), and the median ratio of client to leader p99 is 1.02. The proxy is
+therefore not why the agent fails at high load; the lack of a learnable action effect is.
+
+\subsection{Lessons}
+\begin{itemize}
+\item \textbf{Measure the headroom before learning.} A per-level oracle over fixed batch sizes,
+  computable from the baseline runs alone, showed that the violation criterion leaves less than
+  one point of room. Computing it first would have redirected the effort to the metric where the
+  room is: throughput, or latency at low load.
+\item \textbf{One-second, one-step actions are too weak a signal.} With halve/keep/double and a
+  one-second step, an action changes little before the load changes the state. Larger action
+  steps, a longer step, or a state that includes the load level would give the learner a signal
+  it can separate from the noise.
+\item \textbf{Off-policy data are cheap.} Replaying every logged transition, including those of
+  the baseline runs, used each second of cluster time many times and made it possible to test a
+  different reward without a new run.
+\end{itemize}
+
+\section{Limitations}\label{sec:limits}
+\begin{itemize}
+\item \textbf{Scope of the workload.} All runs are write-only, on one LAN, with 3 replicas and
+  6 keys. The proposal also planned to vary the read fraction and the network delay; neither was
+  done. Reads skip the \texttt{fsync}, and a WAN would make the replication round, not the disk,
+  the cost that batching amortizes, so the learned policy should not be expected to transfer.
+\item \textbf{Two clusters, two regimes.} The offline study ran on a cluster with a 5\,ms
+  \texttt{fsync}; the controller was trained and tested on one with a 0.2\,ms \texttt{fsync}.
+  The offline findings motivate the design, but their numbers do not carry over.
+\item \textbf{Little data per state.} One step costs one second of cluster time. Training saw
+  2{,}237 transitions for 330 states and 3 actions; many states were visited rarely or never and
+  default to ``keep''.
+\item \textbf{Few repetitions.} Each policy ran 3 times per scenario, on two held-out patterns.
+  Differences smaller than the spread between repetitions are not evidence. The second iteration
+  (v2) was designed after the first test had been seen; it was evaluated only on a new pattern,
+  but it is a single post-hoc attempt, not a tuned method.
+\item \textbf{Leader-side reward.} The reward uses latency measured at the leader, which omits
+  the client--leader round trip and any queueing in the client. Evaluation uses client-side latency,
+  so the agent optimizes a proxy of the metric it is judged by.
+\item \textbf{Closed-loop load.} With a fixed number of workers, latency is bounded below by
+  $W/X_{\max}$; from about 100--130 workers on, no batch size meets 50\,ms on cluster B,
+  and every policy violates the target there. An open-loop arrival process would expose different behaviour.
+\end{itemize}
+
+\section{Conclusion}
+I built runtime batch-size control into a Raft implementation and trained a tabular Q-learning
+controller for it on a real cluster, as the proposal planned. Against the proposal's success
+criteria the result is mixed. The learned policy matched AIMD's violation share with 50\% more
+throughput, so criterion~(b) holds. It did not violate the 50\,ms target less often than the best
+fixed batch size, so criterion~(a) does not.
+
+The more useful outcome is the explanation. First, the violation criterion leaves almost no room:
+in a closed loop the number of clients sets a lower bound on latency, and on this cluster a
+per-level oracle over fixed batch sizes improves on the best single value by less than one
+percentage point. The batch size matters for throughput and for latency well below the target,
+and the learned policy captured that: it turns batching off at low load and serves up to seven
+times more requests than the best fixed value there. Second, the learner failed where the effect of
+an action is small relative to the variation of the load. A one-second, factor-of-two action barely
+moves the next reward, and a table with a median of eight visits per state cannot separate that
+effect from noise; a few wrong cells then trap the policy. Third, AIMD's latency-triggered decrease
+has positive feedback under closed-loop overload and should not be used there.
+
+The second iteration supports this explanation. Smoothing the Q table across neighbouring states,
+with no new training data, removed the trap: on a gradual ramp the v2 policy raised the batch size
+to 1{,}024 under overload, matched the best fixed value there, kept the low-load gain, and had the
+highest throughput and reward of all policies. It still did not reduce violations, which on this
+cluster are set by the load.
+
+Three changes follow from this analysis: measure the headroom of the success metric with the
+baseline runs before training; give the learner actions whose effect outlasts the noise (larger
+steps or a longer control interval); and share evidence between neighbouring states with function
+approximation. Extending the study to reads, wide-area delays and open-loop arrivals, and comparing
+against the batching of a production Raft library such as etcd's, are natural next steps.
+
+\section*{Reproducibility}
+Code, data, the per-second logs, the
+cluster driver and the analysis scripts are in the submitted archive
+(\texttt{coen6314-model/}), with dependency versions in \texttt{requirements.txt}.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

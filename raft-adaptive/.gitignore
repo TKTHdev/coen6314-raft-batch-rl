@@ -1,0 +1,11 @@
+# Build output
+raft_server
+raft_server_*
+raftd
+disk_and_communication_latency_measure/benchmark_linux
+
+# Runtime state
+raft_log_*.bin
+raft_state_*.bin
+logs/
+results/

@@ -1,0 +1,54 @@
+[21:08:30] t34 lock held; output in /home/ubuntu/raftad-results/test-20261206-210830
+[21:08:31] tc state saved for trireme-harunari2-1 trireme-harunari2-2 trireme-harunari2-3 trireme-harunari2-12 (40 netem leaves)
+[21:08:40] trireme-harunari2-1 max avg rtt: 0.729 ms
+[21:08:48] trireme-harunari2-2 max avg rtt: 0.491 ms
+[21:08:57] trireme-harunari2-3 max avg rtt: 0.598 ms
+[21:09:05] trireme-harunari2-12 max avg rtt: 0.487 ms
+[21:09:09] trireme-harunari2-1 fsync median/p99 ms: 0.22 0.33
+[21:09:09] trireme-harunari2-2 fsync median/p99 ms: 0.17 0.24
+[21:09:09] trireme-harunari2-3 fsync median/p99 ms: 0.17 0.24
+[21:09:09] run test_qgreedy_r1 policy=q:/mnt/raftad/qtest.json:0:0 dur=145.0s
+[21:11:47]   rc=0  seconds=146  leaders=3 
+[21:11:47] run test_fixed256_r1 policy=fixed:256 dur=145.0s
+[21:14:24]   rc=0  seconds=146  leaders=2 
+[21:14:24] run test_aimd_r1 policy=aimd dur=145.0s
+[21:17:02]   rc=0  seconds=146  leaders=1 
+[21:17:02] run test_fixed1_r1 policy=fixed:1 dur=145.0s
+[21:19:40]   rc=0  seconds=146  leaders=3 
+[21:19:40] run test_fixed1024_r1 policy=fixed:1024 dur=145.0s
+[21:22:17]   rc=0  seconds=146  leaders=1 
+[21:22:17] run test_qgreedy_r2 policy=q:/mnt/raftad/qtest.json:0:0 dur=145.0s
+[21:24:55]   rc=0  seconds=146  leaders=3 
+[21:24:55] run test_fixed256_r2 policy=fixed:256 dur=145.0s
+[21:27:32]   rc=0  seconds=146  leaders=2 
+[21:27:32] run test_aimd_r2 policy=aimd dur=145.0s
+[21:30:10]   rc=0  seconds=146  leaders=3 
+[21:30:10] run test_fixed1_r2 policy=fixed:1 dur=145.0s
+[21:32:47]   rc=0  seconds=146  leaders=3 
+[21:32:47] run test_fixed1024_r2 policy=fixed:1024 dur=145.0s
+[21:35:25]   rc=0  seconds=146  leaders=3 
+[21:35:25] run test_qgreedy_r3 policy=q:/mnt/raftad/qtest.json:0:0 dur=145.0s
+[21:38:02]   rc=0  seconds=146  leaders=3 
+[21:38:02] run test_fixed256_r3 policy=fixed:256 dur=145.0s
+[21:40:40]   rc=0  seconds=146  leaders=2 
+[21:40:40] run test_aimd_r3 policy=aimd dur=145.0s
+[21:43:17]   rc=0  seconds=146  leaders=1 
+[21:43:17] run test_fixed1_r3 policy=fixed:1 dur=145.0s
+[21:45:55]   rc=0  seconds=146  leaders=1 
+[21:45:55] run test_fixed1024_r3 policy=fixed:1024 dur=145.0s
+[21:48:32]   rc=0  seconds=146  leaders=2 
+[21:48:32] stage test done
+[21:48:32] === restore
+== geo netem: trireme-harunari2-1 done ==
+geo netem applied
+== geo netem: trireme-harunari2-2 done ==
+geo netem applied
+== geo netem: trireme-harunari2-3 done ==
+geo netem applied
+== geo netem: trireme-harunari2-12 done ==
+geo netem applied
+[21:48:34]   trireme-harunari2-1 tc identical to backup
+[21:48:35]   trireme-harunari2-2 tc identical to backup
+[21:48:35]   trireme-harunari2-3 tc identical to backup
+[21:48:35]   trireme-harunari2-12 tc identical to backup
+[21:48:35] restore done

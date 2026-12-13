@@ -1,0 +1,45 @@
+{
+  "headroom": {
+    "best_fixed_viol": 0.39097744360902253,
+    "best_fixed_B": 64,
+    "oracle_viol": 0.38278388278388276,
+    "oracle_B_by_level": {
+      "32": 1,
+      "8": 4,
+      "4": 1,
+      "1": 1,
+      "16": 1024,
+      "2": 1,
+      "64": 16,
+      "128": 64,
+      "1024": 16,
+      "256": 256,
+      "512": 256
+    }
+  },
+  "cap_sensitivity": {
+    "states_differing": 0.031914893617021274,
+    "test_decisions_differing": 0.006756756756756757,
+    "highload_reward_by_action_uncapped": {
+      "-1": {
+        "mean": -3.3703734268656715,
+        "std": 3.3260080868222137,
+        "size": 134.0
+      },
+      "0": {
+        "mean": -2.5685574404301073,
+        "std": 2.9137748596934965,
+        "size": 465.0
+      },
+      "1": {
+        "mean": -2.694577169512195,
+        "std": 3.1288768024415012,
+        "size": 164.0
+      }
+    }
+  },
+  "coverage": {
+    "median_visits_per_seen_state": 8.0,
+    "states_seen_lt5": 72
+  }
+}

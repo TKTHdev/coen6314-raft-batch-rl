@@ -1,0 +1,248 @@
+\documentclass[10pt]{article}
+\usepackage[letterpaper,margin=0.7in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{nosep,leftmargin=1.2em}
+\titleformat{\section}{\normalsize\bfseries}{\thesection}{0.5em}{}
+\titleformat{\subsection}{\small\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{6pt}{2pt}
+\titlespacing*{\subsection}{0pt}{4pt}{1pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+\captionsetup{font=small,labelfont=bf,skip=3pt}
+\setlength{\textfloatsep}{8pt}
+\pagestyle{plain}
+\graphicspath{{../figs/}}
+
+\begin{document}
+
+\begin{center}
+{\large\bfseries Learning to Set the Batch Size of Raft Log Replication at Runtime}\\[2pt]
+COEN 6314 Progress Report: Model Development and Qualitative Evaluation
+\quad$\cdot$\quad Harunari Takata (individual project)
+\end{center}
+
+\section*{Status and question}
+A Raft leader writes and replicates client requests in batches of up to $B$; a batch that does not
+fill is written when a 15\,ms linger timer expires. Large $B$ amortizes the \texttt{fsync} and the
+replication round under load but makes requests wait at light load. The approved question is
+whether a \textbf{tabular Q-learning} controller that halves, keeps or doubles $B$ every second can
+beat (1) the best fixed $B$ and (2) an AIMD rule. Since the last report I added runtime control
+of $B$ and per-second instrumentation to TKT-Raft (my Go implementation of Raft), built the
+controller, and trained and tested it on a 3-replica cluster with a 0.2\,ms \texttt{fsync} and
+0.6\,ms round trips (write-only, closed-loop clients, 1.5\,KB values). The static regression study
+of the last report (a Gaussian process predicts p99 within run-to-run noise on measured settings,
+but no static model of $(W,B)$ can drive a controller) motivated the state design below.
+
+\section{Model development}
+\subsection{Task: the Markov decision process}
+\begin{itemize}
+\item \textbf{Step} 1\,s. \textbf{State} $(q,b,\ell)$ observed at the leader: queue length in
+  10 log$_2$ bins, $b=\log_2 B\in\{0..10\}$, leader-side p99 of the last second in 3 bins
+  ($<25$, 25--50, $>50$\,ms); 330 states. \textbf{Actions} halve / keep / double $B\in[1,1024]$.
+\item \textbf{Reward} for the action at second $t$, from the leader's window $[t,t+1)$:
+  $r = X/5000 - \min\!\big(2,\max(0,p_{99}-50\,\text{ms})/50\,\text{ms}\big)$, with $X$ the
+  replies per second. This is the proposal's reward (normalized throughput minus a penalty for
+  p99 above 50\,ms) with one deviation: the penalty is capped at 2. I checked its effect
+  (Section~\ref{sec:fail}).
+\item \textbf{Metric} (client side, as in the proposal): a second \emph{violates} if the client p99
+  of the requests completing in it exceeds 50\,ms or none completes. Reported: share of violating
+  seconds, throughput, mean reward. Warm-up (10\,s) is excluded; no leader change occurred.
+\end{itemize}
+
+\subsection{Approaches compared}
+\begin{itemize}
+\item \textbf{Simple baselines.} Fixed $B=1$ (no batching) and $B=1024$. \textbf{Baseline 1}: the
+  best fixed $B$, chosen on six training runs ($B=1,4,16,64,256,1024$) by fewest violating seconds,
+  ties by throughput $\Rightarrow B=256$. \textbf{Baseline 2 (AIMD)}: halve $B$ if leader p99
+  $>50$\,ms, double it if p99 $<40$\,ms and more than $B$ requests wait.
+\item \textbf{Q-learning v1} (the proposal's model): tabular Q-learning, $\varepsilon$-greedy,
+  trained online, then replayed offline over all stored transitions (experience replay).
+\item \textbf{Q-learning v2} (second iteration, Section~\ref{sec:fail}): kernel-based fitted Q
+  iteration on the \emph{same} transitions; each action value is the weighted mean of the Bellman
+  targets in the state and its neighbours one queue bin and/or one $B$ bin away (weights 1, 0.5,
+  0.25), so neighbouring cells share evidence.
+\end{itemize}
+
+\subsection{Training, hyperparameters and validation}
+\textbf{Training.} Ten online runs share one Q table, with $\varepsilon$ = 1.0, 1.0, 0.7, 0.5, 0.4,
+0.3, 0.2, 0.2, 0.1, 0.1; $\alpha=0.1$, $\gamma=0.9$ (horizon $\approx$10\,s); unseen states keep $B$.
+Each run starts at $B=16$, holds $W=16$ for 10\,s, then each of $W=1,2,4,\dots,1024$ for 12\,s in a
+seeded random order. Q-learning is off-policy, so the six Baseline-1 runs were added to the data:
+2{,}237 transitions in total. The test table replays them for 200 sweeps (seed 0). The
+normalization 5{,}000 is just above the highest per-second throughput seen; a first attempt with
+1{,}500 was stopped after two runs because the throughput term (up to 3) swamped the penalty, and
+its data were discarded. These choices were fixed before any test run and were not tuned.
+
+\textbf{Validation and test data.} The test pattern was fixed before training and uses levels
+never seen in training (none is a power of two): 10\,s at $W=16$, then 15\,s each at $W=3, 12,
+48, 192, 768, 96, 24, 6, 384$. Five policies ran interleaved, 3 repetitions each, \emph{once}; no
+choice was tuned on these runs. Baseline~1 was selected on training runs only. v2 was designed
+after the test had been seen, so it was evaluated on a \emph{new} pattern instead of the test:
+a gradual ramp $W=5,10,20,\dots,640$ and back to 5 in 10\,s steps. Six unit tests check the
+learners against the closed-form $Q^*$ of a 3-state chain (online update, replay, and v2 with
+smoothing off).
+
+\textbf{Computational requirements.} One step costs one second of cluster time (4 VMs with 4 vCPUs
+each): training took 16 runs ($\approx$45\,min), the test 15 runs ($\approx$40\,min), the ramp 12
+runs ($\approx$35\,min). Offline, replaying the table takes 1.9\,s and building v2 1.2\,s on a
+laptop CPU (Ryzen 7 8840HS); a control decision (state binning and table lookup) takes 3\,$\mu$s.
+
+\subsection{Results}
+\begin{table}[h]
+\centering\small
+\caption{Mean $\pm$ s.d. over 3 repetitions. Left: held-out test pattern (135 evaluated s per run).
+Right: second pattern, gradual ramp (150 s per run).}
+\label{tab:res}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrr@{\hspace{14pt}}rrr@{}}
+\toprule
+& \multicolumn{3}{c}{Held-out test} & \multicolumn{3}{c}{Ramp}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+Policy & Violating s & Writes/s & Reward & Violating s & Writes/s & Reward\\
+\midrule
+Q-learning v1 & 45.2 $\pm$ 0.0\% & \textbf{2{,}208} $\pm$ 96 & $-0.127$ & 41.5 $\pm$ 1.4\% & 2{,}070 $\pm$ 106 & $-0.075$\\
+Q-learning v2 (smoothed) & -- & -- & -- & 40.4 $\pm$ 0.7\% & \textbf{2{,}104} $\pm$ 126 & $\mathbf{-0.059}$\\
+Baseline 1: $B=256$ & \textbf{39.3} $\pm$ 7.8\% & 1{,}977 $\pm$ 177 & $\mathbf{-0.092}$ & 40.0 $\pm$ 0.4\% & 1{,}948 $\pm$ 94 & $-0.069$\\
+Baseline 2: AIMD & 45.2 $\pm$ 0.0\% & 1{,}474 $\pm$ 65 & $-0.306$ & \textbf{39.3} $\pm$ 1.9\% & 1{,}624 $\pm$ 166 & $-0.189$\\
+$B=1$ & 45.2 $\pm$ 0.0\% & 1{,}881 $\pm$ 116 & $-0.257$ & -- & -- & --\\
+$B=1024$ & 44.9 $\pm$ 0.4\% & 1{,}727 $\pm$ 75 & $-0.200$ & -- & -- & --\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Against the proposal's criteria.} (a) \emph{Fewer violating seconds than Baseline~1}:
+\textbf{not met} on either pattern (45.2\% vs 39.3\%; 40.4\% vs 40.0\%). (b) \emph{At least AIMD's
+throughput at an equal or lower violation share}: \textbf{met} on the test (same 45.2\%, +50\%
+throughput); on the ramp v2 has +30\% throughput but 1.1 points more violations than AIMD, within
+AIMD's spread. Q-learning had the highest throughput in every test repetition (2{,}200, 2{,}307,
+2{,}116); its 12\% lead over Baseline~1 is within Baseline~1's spread and is not claimed as a win.
+Fig.~\ref{fig:bylevel} shows where the policies differ.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.93\linewidth]{rl_by_level.png}
+\caption{Held-out test by load level (3 repetitions pooled). At $W\ge96$ every policy violates in
+almost every second. At $W\le24$ Q-learning serves 2.9$\times$ more than $B=256$ (1{,}952 vs 669
+writes/s); at $W\ge96$, $B=256$ serves the most (3{,}108 vs 2{,}383).}
+\label{fig:bylevel}
+\end{figure}
+
+\section{Qualitative evaluation and insights}
+\subsection{A representative episode: one success, two failures}
+Fig.~\ref{fig:ts} shows the inputs (load, observed by the controller as queue length and p99), the
+decisions ($B$) and the outcome (client p99) for one test run. \textbf{Success:} at $W=3$ the
+learned policy drops to $B=1$, and the client p99 falls from about 18\,ms to 5.0\,ms (median),
+because requests no longer wait for the linger timer. \textbf{Failure 1:} at $W=384$ and $768$ it
+alternates between $B=4$ and $8$ every second instead of raising $B$, and serves about 21\% less
+than $B=256$. \textbf{Failure 2 (AIMD):} as soon as the p99 exceeds the target, AIMD halves $B$ down to 1.
+Under closed-loop overload the latency is queueing ($R\approx W/X$), not batch fill time; halving $B$
+lowers $X$ and raises $R$, a positive feedback loop. AIMD serves the least at $W\ge96$ (1{,}947
+writes/s).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.93\linewidth]{rl_timeseries.png}
+\caption{Held-out test, repetition 1. Top: active workers $W$. Middle: $B$ chosen by each policy.
+Bottom: client p99 (log scale), 50\,ms target dashed.}
+\label{fig:ts}
+\end{figure}
+
+\subsection{Interpretability: what the table learned}\label{sec:map}
+Fig.~\ref{fig:map} prints the greedy action of every state with its visit count. When the leader's
+p99 is below 25\,ms the table halves $B$ almost everywhere: a correct, simple rule (low latency
+means low load, where batches do not fill) and the source of the low-load gain. With p99 above
+50\,ms and a long queue it leans towards doubling (60\% of those states with $B\le16$), which matches
+the physics, but the region is a patchwork, and 142 of 330 states were never visited.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.93\linewidth]{rl_policy_map.png}
+\caption{Greedy action of the v1 table per state (red halve, gray keep, blue double); numbers are
+training visits; white = never visited (keeps $B$).}
+\label{fig:map}
+\end{figure}
+
+\subsection{Why the failure happens, and a fix that confirmed the explanation}\label{sec:fail}
+\textbf{The signal exists but is small.} At $W\ge96$, starting from $B\le16$, the next second's
+throughput changes by $+229$ writes/s after a doubling, $+70$ after keeping and $-127$ after a
+halving, but with a standard deviation near 400; most reward variation comes from the load, not the
+action. \textbf{A few noisy cells trap $B$.} In the test, state (queue $\ge512$, $B=4$, slow) says
+double, but the next state (queue $\ge512$, $B=8$, slow) says halve: its three values rest on 6
+transitions each. Cells are estimated independently, so neighbours cannot correct them; the median
+visited state was seen only 8 times. \textbf{Not the reward cap:} recomputing every reward without
+the cap (the logs keep $X$ and $p_{99}$) changes the greedy action in 3.2\% of states and 0.7\% of
+test decisions. \textbf{The fix:} v2 shares evidence between neighbouring states. On the ramp it
+raised $B$ to 1{,}024 under overload (median at $W=640$), serving 2{,}977 writes/s like $B=256$
+(2{,}968), while keeping $B$ at 1--4 at the start (3.8$\times$ the throughput of $B=256$ at $W=5$).
+It still raises $B$ late on the way up and lowers it slowly on the way down
+(Fig.~\ref{fig:ramp}).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.93\linewidth]{rl_ramp_timeseries.png}
+\caption{Second pattern (ramp), repetition 1. v2 (purple) follows the load up to $B=1024$ and back
+down to 1; v1 (blue) ends at $B=1024$ at low load; AIMD falls to 1 under overload.}
+\label{fig:ramp}
+\end{figure}
+
+\subsection{Why violations cannot separate the policies}
+On the six fixed-$B$ training runs, no $B$ violates at $W\le32$ and every $B$ violates at
+$W\ge128$; only $W=64$ depends on $B$ (92\% of seconds at $B=1$, 15\% at $B=16$). In a closed loop,
+latency is bounded below by $W/X_{\max}$, and with $X_{\max}\approx3{,}000$ writes/s, 128 workers
+already imply 43\,ms on average. An oracle that knows the load level and picks the best fixed $B$
+for each would violate in 38.3\% of training seconds against 39.1\% for the best single $B$:
+criterion (a) leaves under one point of room for \emph{any} controller on this cluster. The room is
+in throughput at low load (at $W=1$: 1{,}047 writes/s with $B=1$, 102 with $B=256$), which a 50\,ms
+metric cannot see (Fig.~\ref{fig:head}). This is the main negative finding, and it was measurable
+from the baseline runs alone before any training.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.93\linewidth]{rl_headroom.png}
+\caption{Training runs with fixed $B$ by load level. Left: share of seconds over 50\,ms; right:
+throughput. Violations are set by $W$; $B$ changes throughput at low load by up to 10$\times$.}
+\label{fig:head}
+\end{figure}
+
+\subsection{Bias and limitations}
+\begin{itemize}
+\item \textbf{Proxy reward.} The agent sees leader-side latency; the metric is client-side. On this
+  LAN they classify 97.4\% of test seconds the same way (median ratio 1.02), so the proxy is not
+  the cause of the failure, but it would be on a WAN.
+\item \textbf{Training distribution.} Training used powers of two held for 12\,s with abrupt jumps;
+  states reached only by gradual change (large $B$ at low load) are rare, which explains v2's slow
+  descent on the ramp.
+\item \textbf{Scope.} One cluster, write-only, 3 replicas, closed-loop clients, 3 repetitions per
+  policy. v2 is a single post-hoc iteration evaluated on a fresh pattern, not a tuned method.
+\end{itemize}
+
+\textbf{What the comparison taught me.} (1) Measure the headroom of the success metric with the
+baselines before training. (2) A one-second, factor-of-two action is too weak against load noise;
+tabular RL then fails through a handful of wrong cells, not on average. (3) Generalizing across
+neighbouring states fixed that without new data, so data efficiency, not the RL formulation, was
+the bottleneck. (4) Off-policy replay of logged transitions made each second of cluster time
+reusable and let me test reward variants offline.
+
+\section{What remains for the final submission}
+\begin{enumerate}
+\item \textbf{Stronger actions and more data where it matters}: actions $\times4/\div4$ or a 2--3\,s
+  step, and training on gradual ramps that spend more time at $W=32$--$256$; then one fresh test.
+\item \textbf{A throughput-aware criterion} that reflects where the headroom is (e.g., throughput at
+  equal violations, or a lower latency target at light load), reported alongside the proposal's.
+\item \textbf{More repetitions} (at least 5) for the final comparison, and an open-loop arrival
+  pattern if time allows.
+\item \textbf{Final report and video}, with the code, logs and scripts released
+  (\texttt{rl.py}, \texttt{rl\_extra.py}, \texttt{plots\_rl.py} and \texttt{raft-adaptive/}).
+\end{enumerate}
+
+\end{document}

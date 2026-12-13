@@ -1,0 +1,18 @@
+[Bench] peers map[1:192.168.73.207:15001 2:192.168.73.146:15002 3:192.168.73.204:15003], schedule [{10000000000 16} {10000000000 5} {10000000000 10} {10000000000 20} {10000000000 40} {10000000000 80} {10000000000 160} {10000000000 320} {10000000000 640} {10000000000 320} {10000000000 160} {10000000000 80} {10000000000 40} {10000000000 20} {10000000000 10} {10000000000 5}] (160s), max workers 640
+[Bench] 22:17:44 workers=16 for 10s
+[Bench] 22:17:54 workers=5 for 10s
+[Bench] 22:18:04 workers=10 for 10s
+[Bench] 22:18:14 workers=20 for 10s
+[Bench] 22:18:24 workers=40 for 10s
+[Bench] 22:18:34 workers=80 for 10s
+[Bench] 22:18:44 workers=160 for 10s
+[Bench] 22:18:54 workers=320 for 10s
+[Bench] 22:19:04 workers=640 for 10s
+[Bench] 22:19:14 workers=320 for 10s
+[Bench] 22:19:24 workers=160 for 10s
+[Bench] 22:19:34 workers=80 for 10s
+[Bench] 22:19:44 workers=40 for 10s
+[Bench] 22:19:54 workers=20 for 10s
+[Bench] 22:20:04 workers=10 for 10s
+[Bench] 22:20:14 workers=5 for 10s
+[Bench] done

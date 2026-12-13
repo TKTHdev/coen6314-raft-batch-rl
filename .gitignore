@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+raft-adaptive/cluster/raftad
+# LaTeX build files
+final/*.aux
+report/*.aux
+final/*.log
+report/*.log
+final/*.fls
+report/*.fls
+final/*.fdb_latexmk
+report/*.fdb_latexmk
+final/*.out
+report/*.out
+final/*.blg
+report/*.blg
+final/*.synctex.gz
+report/*.synctex.gz

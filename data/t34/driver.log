@@ -1,0 +1,56 @@
+[20:25:57] t34 lock held; output in /home/ubuntu/raftad-results/train-20261206-202557
+[20:25:58] tc state saved for trireme-harunari2-1 trireme-harunari2-2 trireme-harunari2-3 trireme-harunari2-12 (40 netem leaves)
+[20:26:07] trireme-harunari2-1 max avg rtt: 0.624 ms
+[20:26:15] trireme-harunari2-2 max avg rtt: 0.549 ms
+[20:26:24] trireme-harunari2-3 max avg rtt: 0.755 ms
+[20:26:32] trireme-harunari2-12 max avg rtt: 0.624 ms
+[20:26:35] trireme-harunari2-1 fsync median/p99 ms: 0.17 0.22
+[20:26:35] trireme-harunari2-2 fsync median/p99 ms: 0.21 0.30
+[20:26:36] trireme-harunari2-3 fsync median/p99 ms: 0.20 0.24
+[20:26:36] run rl_01_eps1.0 policy=q:/mnt/raftad/q.json:1.0:1 dur=142.0s
+[20:29:10]   rc=0  seconds=143  leaders=2 
+[20:29:10] run rl_02_eps1.0 policy=q:/mnt/raftad/q.json:1.0:1 dur=142.0s
+[20:31:45]   rc=0  seconds=143  leaders=2 
+[20:31:45] run rl_03_eps0.7 policy=q:/mnt/raftad/q.json:0.7:1 dur=142.0s
+[20:34:19]   rc=0  seconds=143  leaders=1 
+[20:34:19] run rl_04_eps0.5 policy=q:/mnt/raftad/q.json:0.5:1 dur=142.0s
+[20:36:54]   rc=0  seconds=143  leaders=2 
+[20:36:54] run rl_05_eps0.4 policy=q:/mnt/raftad/q.json:0.4:1 dur=142.0s
+[20:39:29]   rc=0  seconds=143  leaders=2 
+[20:39:29] run rl_06_eps0.3 policy=q:/mnt/raftad/q.json:0.3:1 dur=142.0s
+[20:42:04]   rc=0  seconds=144  leaders=1 
+[20:42:04] run rl_07_eps0.2 policy=q:/mnt/raftad/q.json:0.2:1 dur=142.0s
+[20:44:38]   rc=0  seconds=143  leaders=1 
+[20:44:38] run rl_08_eps0.2 policy=q:/mnt/raftad/q.json:0.2:1 dur=142.0s
+[20:47:13]   rc=0  seconds=143  leaders=2 
+[20:47:13] run rl_09_eps0.1 policy=q:/mnt/raftad/q.json:0.1:1 dur=142.0s
+[20:49:47]   rc=0  seconds=143  leaders=3 
+[20:49:47] run rl_10_eps0.1 policy=q:/mnt/raftad/q.json:0.1:1 dur=142.0s
+[20:52:22]   rc=0  seconds=143  leaders=3 
+[20:52:22] run fixed_B1 policy=fixed:1 dur=142.0s
+[20:54:56]   rc=0  seconds=143  leaders=3 
+[20:54:56] run fixed_B4 policy=fixed:4 dur=142.0s
+[20:57:31]   rc=0  seconds=143  leaders=1 
+[20:57:31] run fixed_B16 policy=fixed:16 dur=142.0s
+[21:00:05]   rc=0  seconds=143  leaders=3 
+[21:00:05] run fixed_B64 policy=fixed:64 dur=142.0s
+[21:02:39]   rc=0  seconds=143  leaders=2 
+[21:02:39] run fixed_B256 policy=fixed:256 dur=142.0s
+[21:05:14]   rc=0  seconds=143  leaders=3 
+[21:05:14] run fixed_B1024 policy=fixed:1024 dur=142.0s
+[21:07:48]   rc=0  seconds=143  leaders=3 
+[21:07:48] stage train done
+[21:07:48] === restore
+== geo netem: trireme-harunari2-1 done ==
+geo netem applied
+== geo netem: trireme-harunari2-2 done ==
+geo netem applied
+== geo netem: trireme-harunari2-3 done ==
+geo netem applied
+== geo netem: trireme-harunari2-12 done ==
+geo netem applied
+[21:07:51]   trireme-harunari2-1 tc identical to backup
+[21:07:51]   trireme-harunari2-2 tc identical to backup
+[21:07:51]   trireme-harunari2-3 tc identical to backup
+[21:07:51]   trireme-harunari2-12 tc identical to backup
+[21:07:51] restore done

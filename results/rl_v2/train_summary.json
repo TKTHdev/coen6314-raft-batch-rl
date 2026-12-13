@@ -1,0 +1,10 @@
+{
+  "bbest": 256,
+  "transitions": 2237,
+  "states_seen": 188,
+  "state_action_pairs_seen": 381,
+  "pairs_seen_ge5": 153,
+  "state_space": 330,
+  "pairs_space": 990,
+  "online_vs_offline_greedy_agreement": 0.6727272727272727
+}
